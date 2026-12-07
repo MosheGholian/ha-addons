@@ -89,7 +89,7 @@ P = Protect()
 
 STOP = set("a an the of at on in to for and or is was were did does do when who what which where show me find any anyone came come comes coming there that this with by from my our i it its last past today yesterday week night morning afternoon evening camera cameras clip clips video videos footage detection detections".split())
 ALIAS = {"pickup": "truck", "suvs": "suv", "trucks": "truck", "vans": "van", "cars": "car", "buses": "bus", "bikes": "bike", "motorcycles": "motorcycle",
-         "people": "person", "persons": "person", "man": "person", "woman": "person", "vehicles": "vehicle", "packages": "package",
+         "people": "person", "persons": "person", "men": "man", "women": "woman", "vehicles": "vehicle", "packages": "package",
          "animals": "animal", "faces": "face", "plates": "licenseplate", "plate": "licenseplate", "grey": "gray"}
 
 
@@ -127,6 +127,14 @@ def thumb_words(t):
     for v in vals:
         words.add(v)
         words.update(v.split())
+    for rt in t.get("ramTags") or []:
+        try:
+            if float(rt.get("confScore") or 0) >= 0.8 and rt.get("tag"):
+                tag = str(rt["tag"]).lower()
+                words.add(tag)
+                words.update(tag.split())
+        except (TypeError, ValueError, AttributeError):
+            pass
     words = {w.replace(" ", "") if w == "license plate" else w for w in words}
     if "licenseplate" in words or any("plate" in l for l in labels):
         words.add("licenseplate")
