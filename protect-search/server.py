@@ -1,0 +1,275 @@
+import http.cookiejar, json, os, re, ssl, sys, threading, time, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+OPTS = {}
+try:
+    with open("/data/options.json") as f:
+        OPTS = json.load(f)
+except Exception:
+    pass
+
+HOST = (OPTS.get("console_host") or os.environ.get("CONSOLE_HOST") or "").strip()
+USER = (OPTS.get("username") or os.environ.get("PROTECT_USER") or "").strip()
+PASSWORD = (OPTS.get("password") or os.environ.get("PROTECT_PASSWORD") or "")
+INGRESS_IP = os.environ.get("INGRESS_IP", "172.30.32.2")
+PORT = int(os.environ.get("PORT", "8099"))
+SECRETS = [s for s in (PASSWORD,) if s]
+
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
+
+
+def log(*a):
+    msg = " ".join(str(x) for x in a)
+    for s in SECRETS:
+        msg = msg.replace(s, "***")
+    print(msg, flush=True)
+
+
+class Protect:
+    """One signed in Protect session that signs in again by itself when it expires."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), urllib.request.HTTPSHandler(context=CTX))
+        self.csrf = ""
+        self.ok = False
+
+    def _remember(self, resp):
+        t = resp.headers.get("X-Updated-CSRF-Token") or resp.headers.get("X-CSRF-Token")
+        if t:
+            self.csrf = t
+
+    def login(self):
+        body = json.dumps({"username": USER, "password": PASSWORD, "remember": True, "token": ""}).encode()
+        req = urllib.request.Request("https://%s/api/auth/login" % HOST, data=body, method="POST",
+                                     headers={"Content-Type": "application/json", "Accept": "application/json"})
+        try:
+            with self.opener.open(req, timeout=15) as r:
+                self._remember(r)
+                r.read()
+        except urllib.error.HTTPError as e:
+            self.ok = False
+            raise RuntimeError("Protect rejected the login (%s). Check the username and password in the app configuration." % e.code)
+        except Exception as e:
+            self.ok = False
+            raise RuntimeError("Could not reach Protect (%s)" % e.__class__.__name__)
+        self.ok = True
+        log("Signed in to Protect")
+
+    def get(self, path, params=None, raw=False):
+        qs = urllib.parse.urlencode(params or [], doseq=True)
+        url = "https://%s%s%s" % (HOST, path, ("?" + qs) if qs else "")
+        for attempt in (0, 1):
+            with self.lock:
+                if not self.ok:
+                    self.login()
+            req = urllib.request.Request(url, headers={"Accept": "application/json", "X-CSRF-Token": self.csrf})
+            try:
+                with self.opener.open(req, timeout=30) as r:
+                    self._remember(r)
+                    data = r.read()
+                    return (r.status, data) if raw else json.loads(data or b"null")
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403) and attempt == 0:
+                    self.ok = False
+                    continue
+                if raw:
+                    return e.code, e.read()
+                raise RuntimeError("Protect answered %s" % e.code)
+            except Exception as e:
+                raise RuntimeError("Could not reach Protect (%s)" % e.__class__.__name__)
+
+
+P = Protect()
+
+STOP = set("a an the of at on in to for and or is was were did does do when who what which where show me find any anyone came come comes coming there that this with by from my our i it its last past today yesterday week night morning afternoon evening camera cameras clip clips video videos footage detection detections".split())
+ALIAS = {"pickup": "truck", "suvs": "suv", "trucks": "truck", "vans": "van", "cars": "car", "buses": "bus", "bikes": "bike", "motorcycles": "motorcycle",
+         "people": "person", "persons": "person", "man": "person", "woman": "person", "vehicles": "vehicle", "packages": "package",
+         "animals": "animal", "faces": "face", "plates": "licenseplate", "plate": "licenseplate", "grey": "gray"}
+
+
+def tokens(text):
+    out = []
+    for w in re.sub(r"[^a-z0-9 ]", " ", str(text or "").lower()).split():
+        if w in STOP:
+            continue
+        out.append(ALIAS.get(w, w))
+    return out
+
+
+def collect_vals(obj, out):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("val", "name", "plate", "licensePlate") and isinstance(v, (str, int)):
+                out.add(str(v).lower())
+            else:
+                collect_vals(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            collect_vals(v, out)
+
+
+def thumb_words(t):
+    words = set()
+    labels = [str(x).lower() for x in (t.get("labels") or [])]
+    for lab in labels:
+        words.add(lab.split(":")[-1])
+        words.add(lab.replace(":", ""))
+    if t.get("type"):
+        words.add(str(t["type"]).lower())
+    vals = set()
+    collect_vals(t.get("attributes") or {}, vals)
+    for v in vals:
+        words.add(v)
+        words.update(v.split())
+    words = {w.replace(" ", "") if w == "license plate" else w for w in words}
+    if "licenseplate" in words or any("plate" in l for l in labels):
+        words.add("licenseplate")
+    return labels, words
+
+
+def summarize(t):
+    labels = t.get("labels") or []
+    pick = lambda p: [l.split(":", 1)[1] for l in labels if l.lower().startswith(p + ":")]
+    attrs = t.get("attributes") or {}
+    return {
+        "type": t.get("type"),
+        "vehicleType": (attrs.get("vehicleType") or {}).get("val") or (pick("vehicleType") or [None])[0],
+        "color": (attrs.get("color") or {}).get("val") or (pick("color") or [None])[0],
+        "brand": (pick("vehicleBrand") or [None])[0],
+        "confidence": t.get("confidence"),
+        "thumb": t.get("croppedId"),
+    }
+
+
+def match_event(ev, toks, want_labels):
+    """Return the summary of the first detected object in the event that satisfies every word and label."""
+    md = ev.get("metadata") or {}
+    thumbs = md.get("detectedThumbnails") or md.get("detected_thumbnails") or []
+    evtypes = {str(x).lower() for x in (ev.get("smartDetectTypes") or ev.get("smart_detect_types") or [])}
+    if not toks and not want_labels:
+        return summarize(thumbs[0]) if thumbs else {"type": next(iter(evtypes), None)}
+    for t in thumbs:
+        labels, words = thumb_words(t)
+        words |= evtypes
+        if all(any(tok == w or tok == w.rstrip("s") or tok + "s" == w for w in words) for tok in toks) and all(w.lower() in labels for w in want_labels):
+            return summarize(t)
+    return None
+
+
+def fetch_window(start_ms, end_ms, types, limit=1000):
+    out, offset = [], 0
+    while True:
+        params = [("start", start_ms), ("end", end_ms), ("orderDirection", "DESC"), ("limit", limit), ("offset", offset)] + [("types", t) for t in types]
+        page = P.get("/proxy/protect/api/events", params)
+        if not isinstance(page, list):
+            break
+        out.extend(page)
+        if len(page) < limit or offset > 20000:
+            break
+        offset += limit
+    return out
+
+
+def search(q):
+    now = int(time.time() * 1000)
+    days = max(1, min(int(float((q.get("days") or ["7"])[0])), 120))
+    end = int((q.get("end") or [now])[0])
+    start = int((q.get("start") or [end - days * 86400000])[0])
+    toks = tokens((q.get("q") or [""])[0])
+    want = [x for x in (q.get("labels") or [""])[0].split(",") if x]
+    cams = {x for x in (q.get("camera") or [""])[0].split(",") if x}
+    limit = max(1, min(int((q.get("limit") or ["300"])[0]), 1000))
+    types = ["smartDetectZone"]
+    if "ring" in (q.get("types") or [""])[0].split(","):
+        types.append("ring")
+    wins, s = [], start
+    while s < end:
+        e = min(s + 86400000, end)
+        wins.append((s, e))
+        s = e
+    scanned, found, errors = 0, [], 0
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for res in ex.map(lambda w: _safe(w, types), wins):
+            if res is None:
+                errors += 1
+                continue
+            for ev in res:
+                scanned += 1
+                cam = ev.get("camera") or ev.get("cameraId") or ""
+                if cams and cam not in cams:
+                    continue
+                m = match_event(ev, toks, want)
+                if m is None:
+                    continue
+                found.append({"id": ev.get("id"), "camera": cam, "start": ev.get("start"), "end": ev.get("end"), "score": ev.get("score"), "match": m})
+    found.sort(key=lambda x: x.get("start") or 0, reverse=True)
+    return {"ok": True, "count": len(found), "scanned": scanned, "windows": len(wins), "window_errors": errors,
+            "truncated": len(found) > limit, "start": start, "end": end, "words": toks, "events": found[:limit]}
+
+
+def _safe(w, types):
+    try:
+        return fetch_window(w[0], w[1], types)
+    except Exception as e:
+        log("Window failed:", e)
+        return None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ProtectSearch/0.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.client_address[0] != INGRESS_IP:
+            return self._send(403, {"ok": False, "error": "forbidden"})
+        u = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        route = u.path.rstrip("/")
+        try:
+            if route == "/search":
+                return self._send(200, search(q))
+            if route == "/probe":
+                path = (q.get("path") or [""])[0]
+                if not path.startswith("/proxy/protect/api/") or ".." in path:
+                    return self._send(400, {"ok": False, "error": "path must start with /proxy/protect/api/"})
+                params = [(k, v) for k, vs in q.items() if k != "path" for v in vs]
+                status, data = P.get(path, params, raw=True)
+                text = data.decode("utf-8", "replace")
+                return self._send(200, {"ok": True, "status": status, "bytes": len(text), "body": text[: int((q.get("max") or ["6000"])[0])]})
+            return self._send(200, {"ok": True, "service": "UniFi Protect Search", "signed_in": P.ok})
+        except Exception as e:
+            log("Request failed:", e)
+            return self._send(502, {"ok": False, "error": str(e)})
+
+
+def main():
+    if not HOST or not USER or not PASSWORD:
+        log("Set console_host, username and password in the app configuration, then restart.")
+        sys.exit(1)
+    try:
+        P.login()
+    except Exception as e:
+        log("First sign in failed:", e)
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    log("UniFi Protect Search listening on port", PORT)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
