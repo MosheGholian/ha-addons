@@ -193,13 +193,16 @@ def search(q):
         e = min(s + 86400000, end)
         wins.append((s, e))
         s = e
-    scanned, found, errors = 0, [], 0
+    scanned, found, errors, seen = 0, [], 0, set()
     with ThreadPoolExecutor(max_workers=4) as ex:
         for res in ex.map(lambda w: _safe(w, types), wins):
             if res is None:
                 errors += 1
                 continue
             for ev in res:
+                if ev.get("id") in seen:
+                    continue
+                seen.add(ev.get("id"))
                 scanned += 1
                 cam = ev.get("camera") or ev.get("cameraId") or ""
                 if cams and cam not in cams:
