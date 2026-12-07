@@ -1,5 +1,5 @@
 name: UniFi Protect Search
-version: "0.1.0"
+version: "0.1.1"
 slug: protect_search
 description: Lets the Home Assistant NVR dashboard search UniFi Protect detections by vehicle type, color, brand, plate and more, over any range of days
 url: https://github.com/MosheGholian/ha-addons
@@ -16,7 +16,10 @@ options:
   console_host: ""
   username: ""
   password: ""
+  extra_allowed_ips: []
 schema:
   console_host: str
   username: str
   password: password
+  extra_allowed_ips:
+    - str?

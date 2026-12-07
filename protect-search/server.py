@@ -13,6 +13,7 @@ HOST = (OPTS.get("console_host") or os.environ.get("CONSOLE_HOST") or "").strip(
 USER = (OPTS.get("username") or os.environ.get("PROTECT_USER") or "").strip()
 PASSWORD = (OPTS.get("password") or os.environ.get("PROTECT_PASSWORD") or "")
 INGRESS_IP = os.environ.get("INGRESS_IP", "172.30.32.2")
+ALLOWED = {INGRESS_IP} | {str(x).strip() for x in (OPTS.get("extra_allowed_ips") or []) if str(x).strip()}
 PORT = int(os.environ.get("PORT", "8099"))
 SECRETS = [s for s in (PASSWORD,) if s]
 
@@ -236,8 +237,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.client_address[0] != INGRESS_IP:
-            return self._send(403, {"ok": False, "error": "forbidden"})
+        if self.client_address[0] not in ALLOWED:
+            return self._send(403, {"ok": False, "error": "forbidden", "from": self.client_address[0]})
         u = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(u.query)
         route = u.path.rstrip("/")
