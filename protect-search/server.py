@@ -340,6 +340,19 @@ def log_clip_names(ev, cam, name):
             LOGGED.pop(k, None)
 
 
+def backfill(q):
+    """One time catch up: log the names Protect already recognized in the last N hours (default 24, up to 168)."""
+    hours = max(1, min(int(float((q.get("hours") or ["24"])[0])), 168))
+    now = int(time.time() * 1000)
+    done = 0
+    for ev in fetch_window(now - hours * 3600000, now, ["smartDetectZone"], limit=500):
+        f = face_of(ev)
+        if f:
+            log_clip_names(ev, ev.get("camera") or ev.get("cameraId") or "", f[0])
+            done += 1
+    return {"ok": True, "hours": hours, "named_events": done}
+
+
 def watch_names():
     """Every few seconds look at fresh detections and tell Home Assistant the moment Protect puts a name on a face."""
     if not SUPERVISOR_TOKEN:
@@ -404,6 +417,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, search(q))
             if route == "/who":
                 return self._send(200, who(q))
+            if route == "/backfill":
+                return self._send(200, backfill(q))
             if route == "/probe":
                 path = (q.get("path") or [""])[0]
                 if not path.startswith("/proxy/protect/api/") or ".." in path:
