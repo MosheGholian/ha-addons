@@ -300,6 +300,46 @@ def publish_name(camera, event_id, name):
         r.read()
 
 
+CAM_ENTITIES = {
+    "6aee148002876203e41b8dd9": "camera.front_doorbell_high_resolution_channel",
+    "6b0f588003acf603e404d9b9": "camera.patio_doorbell_high_resolution_channel",
+}
+CAM_ENTITIES.update(OPTS.get("camera_entities") or {})
+LOGGED = {}
+
+
+def log_name(camera, event_id, name):
+    """Keep the name with the clip itself: one logbook entry '<event id>|<name>' on the camera entity, which the NVR lists read."""
+    ent = CAM_ENTITIES.get(camera)
+    if not ent or not name:
+        return
+    body = json.dumps({"name": "Recognized face", "message": "%s|%s" % (event_id, name), "entity_id": ent, "domain": "camera"}).encode()
+    req = urllib.request.Request("http://supervisor/core/api/services/logbook/log", data=body, method="POST",
+                                 headers={"Authorization": "Bearer " + SUPERVISOR_TOKEN, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+
+
+def log_clip_names(ev, cam, name):
+    """Attach the name to the detection and to any doorbell press that happened while that person was in view."""
+    eid = ev.get("id")
+    if LOGGED.get(eid) != name:
+        log_name(cam, eid, name)
+        LOGGED[eid] = name
+    start = ev.get("start") or 0
+    end = ev.get("end") or int(time.time() * 1000)
+    for r in fetch_window(start - 60000, end + 60000, ["ring"], limit=50):
+        rid = r.get("id")
+        if not rid or (r.get("camera") or r.get("cameraId")) != cam:
+            continue
+        if LOGGED.get(rid) != name:
+            log_name(cam, rid, name)
+            LOGGED[rid] = name
+    if len(LOGGED) > 800:
+        for k in list(LOGGED)[:400]:
+            LOGGED.pop(k, None)
+
+
 def watch_names():
     """Every few seconds look at fresh detections and tell Home Assistant the moment Protect puts a name on a face."""
     if not SUPERVISOR_TOKEN:
@@ -314,6 +354,11 @@ def watch_names():
                     continue
                 f = face_of(ev)
                 name = f[0] if f else ""
+                if name:
+                    try:
+                        log_clip_names(ev, ev.get("camera") or ev.get("cameraId") or "", name)
+                    except Exception as e:
+                        log("Clip name log failed:", e)
                 if not name and ev.get("end") is None:
                     continue
                 if eid in NAMED and NAMED[eid] == name:
