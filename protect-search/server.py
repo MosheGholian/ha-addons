@@ -310,15 +310,20 @@ def watch_names():
             now = int(time.time() * 1000)
             for ev in fetch_window(now - 180000, now, ["smartDetectZone"], limit=100):
                 eid = ev.get("id")
-                f = face_of(ev)
-                if not eid or not f:
+                if not eid:
                     continue
-                if NAMED.get(eid) == f[0]:
+                f = face_of(ev)
+                name = f[0] if f else ""
+                if not name and ev.get("end") is None:
+                    continue
+                if eid in NAMED and NAMED[eid] == name:
+                    continue
+                if eid in NAMED and not name:
                     continue
                 cam = ev.get("camera") or ev.get("cameraId") or ""
-                publish_name(cam, eid, f[0])
-                NAMED[eid] = f[0]
-                log("Published name for event", eid)
+                publish_name(cam, eid, name)
+                NAMED[eid] = name
+                log("Published", "name" if name else "no name", "for event", eid)
             if len(NAMED) > 500:
                 for k in list(NAMED)[:250]:
                     NAMED.pop(k, None)
