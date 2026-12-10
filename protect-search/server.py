@@ -285,6 +285,49 @@ def who(q):
     return out
 
 
+SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+NAME_HELPER = (OPTS.get("name_helper") or "input_text.protect_recognized_face").strip()
+NAMED = {}
+
+
+def publish_name(camera, event_id, name):
+    """Write 'seconds|camera|event|name' into a Home Assistant helper so automations can read who was recognized."""
+    value = "%d|%s|%s|%s" % (int(time.time()), camera, event_id, name)[:255]
+    body = json.dumps({"entity_id": NAME_HELPER, "value": value}).encode()
+    req = urllib.request.Request("http://supervisor/core/api/services/input_text/set_value", data=body, method="POST",
+                                 headers={"Authorization": "Bearer " + SUPERVISOR_TOKEN, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        r.read()
+
+
+def watch_names():
+    """Every few seconds look at fresh detections and tell Home Assistant the moment Protect puts a name on a face."""
+    if not SUPERVISOR_TOKEN:
+        log("No Home Assistant access, names will not be published")
+        return
+    while True:
+        try:
+            now = int(time.time() * 1000)
+            for ev in fetch_window(now - 180000, now, ["smartDetectZone"], limit=100):
+                eid = ev.get("id")
+                f = face_of(ev)
+                if not eid or not f:
+                    continue
+                if NAMED.get(eid) == f[0]:
+                    continue
+                cam = ev.get("camera") or ev.get("cameraId") or ""
+                publish_name(cam, eid, f[0])
+                NAMED[eid] = f[0]
+                log("Published name for event", eid)
+            if len(NAMED) > 500:
+                for k in list(NAMED)[:250]:
+                    NAMED.pop(k, None)
+        except Exception as e:
+            log("Name watch failed:", e)
+            time.sleep(10)
+        time.sleep(3)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ProtectSearch/0.1"
 
@@ -333,6 +376,7 @@ def main():
         P.login()
     except Exception as e:
         log("First sign in failed:", e)
+    threading.Thread(target=watch_names, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     log("UniFi Protect Search listening on port", PORT)
     srv.serve_forever()
