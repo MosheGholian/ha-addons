@@ -238,16 +238,19 @@ def face_of(ev):
     thumbs = md.get("detectedThumbnails") or md.get("detected_thumbnails") or []
     best = None
     for t in thumbs:
-        g = t.get("group") or {}
-        name = str(g.get("matchedName") or g.get("name") or "").strip()
+        if str(t.get("type") or "").lower() != "face":
+            continue
+        name = str(t.get("name") or "").strip()
         if not name:
             continue
+        labels = [str(x) for x in (t.get("labels") or [])]
+        gid = next((l.split(":", 1)[1] for l in labels if l.startswith("group:")), None)
         try:
-            conf = float(g.get("confidence") if g.get("confidence") is not None else t.get("confidence") or 0)
+            conf = float(t.get("confidence") or 0)
         except (TypeError, ValueError):
             conf = 0.0
         if best is None or conf > best[2]:
-            best = (name, g.get("id"), conf)
+            best = (name, gid, conf)
     return best
 
 
@@ -278,7 +281,7 @@ def who(q):
         out.update(event=events[0].get("id"), ended=events[0].get("end") is not None)
     if debug and events:
         md = events[0].get("metadata") or {}
-        out["debug"] = {"keys": sorted(events[0].keys()), "thumbs": [{k: v for k, v in t.items() if k in ("type", "group", "confidence")} for t in (md.get("detectedThumbnails") or [])][:5]}
+        out["debug"] = {"keys": sorted(events[0].keys()), "thumbs": [{k: v for k, v in t.items() if k in ("type", "name", "labels", "confidence")} for t in (md.get("detectedThumbnails") or [])][:5]}
     return out
 
 
