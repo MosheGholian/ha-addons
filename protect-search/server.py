@@ -232,6 +232,56 @@ def _safe(w, types):
         return None
 
 
+def face_of(ev):
+    """Return the best recognized Known Face on an event as (name, face id, confidence), or None."""
+    md = ev.get("metadata") or {}
+    thumbs = md.get("detectedThumbnails") or md.get("detected_thumbnails") or []
+    best = None
+    for t in thumbs:
+        g = t.get("group") or {}
+        name = str(g.get("matchedName") or g.get("name") or "").strip()
+        if not name:
+            continue
+        try:
+            conf = float(g.get("confidence") if g.get("confidence") is not None else t.get("confidence") or 0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        if best is None or conf > best[2]:
+            best = (name, g.get("id"), conf)
+    return best
+
+
+def who(q):
+    """Name of the person Protect recognized, for one event id or for the newest event on a camera."""
+    debug = (q.get("debug") or [""])[0] == "1"
+    eid = (q.get("event") or [""])[0].strip()
+    if eid:
+        if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", eid):
+            return {"ok": False, "error": "bad event id"}
+        ev = P.get("/proxy/protect/api/events/" + eid)
+        events = [ev] if isinstance(ev, dict) else []
+    else:
+        cam = (q.get("camera") or [""])[0].strip()
+        if not cam:
+            return {"ok": False, "error": "give event or camera"}
+        now = int(time.time() * 1000)
+        since = int((q.get("since") or [now - 120000])[0])
+        events = [e for e in fetch_window(since, now, ["smartDetectZone"], limit=100) if (e.get("camera") or e.get("cameraId")) == cam]
+        events.sort(key=lambda e: e.get("start") or 0, reverse=True)
+    out = {"ok": True, "name": None, "face_id": None, "confidence": None, "event": None, "ended": None, "checked": len(events)}
+    for ev in events:
+        f = face_of(ev)
+        if f:
+            out.update(name=f[0], face_id=f[1], confidence=f[2], event=ev.get("id"), ended=ev.get("end") is not None)
+            break
+    if out["name"] is None and events:
+        out.update(event=events[0].get("id"), ended=events[0].get("end") is not None)
+    if debug and events:
+        md = events[0].get("metadata") or {}
+        out["debug"] = {"keys": sorted(events[0].keys()), "thumbs": [{k: v for k, v in t.items() if k in ("type", "group", "confidence")} for t in (md.get("detectedThumbnails") or [])][:5]}
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ProtectSearch/0.1"
 
@@ -256,6 +306,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if route == "/search":
                 return self._send(200, search(q))
+            if route == "/who":
+                return self._send(200, who(q))
             if route == "/probe":
                 path = (q.get("path") or [""])[0]
                 if not path.startswith("/proxy/protect/api/") or ".." in path:
