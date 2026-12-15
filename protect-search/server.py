@@ -243,87 +243,41 @@ def face_write(route, body):
         return 502, {"ok": False, "error": "Protect answered %s" % status}
     return 200, dict({"ok": True}, **extra)
 
-STOP = set("a an the of at on in to for and or is was were did does do when who what which where show me find any anyone came come comes coming there that this with by from my our i it its last past today yesterday week night morning afternoon evening camera cameras clip clips video videos footage detection detections".split())
-ALIAS = {"pickup": "truck", "suvs": "suv", "trucks": "truck", "vans": "van", "cars": "car", "buses": "bus", "bikes": "bike", "motorcycles": "motorcycle",
-         "people": "person", "persons": "person", "men": "man", "women": "woman", "vehicles": "vehicle", "packages": "package",
-         "animals": "animal", "faces": "face", "plates": "licenseplate", "plate": "licenseplate", "grey": "gray"}
+NLS = "/proxy/protect/api/detection-nls"
 
 
-def tokens(text):
-    out = []
-    for w in re.sub(r"[^a-z0-9 ]", " ", str(text or "").lower()).split():
-        if w in STOP:
-            continue
-        out.append(ALIAS.get(w, w))
-    return out
+def smart_search(q):
+    """Protect's own plain English search (Find Anything). Protect reads the words, ranks the detections
+    and, unless a range is passed, reads any day or time out of the sentence itself."""
+    text = " ".join(str((q.get("q") or [""])[0]).split())[:200]
+    if not text:
+        return {"ok": False, "error": "type something to search for"}
+    base = [("searchText", text), ("limit", 100)]
+    start, end = (q.get("start") or [""])[0], (q.get("end") or [""])[0]
+    if start and end:
+        base += [("start", int(start)), ("end", int(end)), ("ignoreTimeFilterFromText", "true")]
+    # Protect takes one camera at a time, so several picked cameras are asked one by one.
+    cams = [clean_id(x, CROP_ID) for x in (q.get("camera") or [""])[0].split(",") if x][:40] or [None]
 
+    def ask(cam):
+        return P.get(NLS, base + ([("cameras", cam)] if cam else []))
 
-def collect_vals(obj, out):
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k in ("val", "name", "plate", "licensePlate") and isinstance(v, (str, int)):
-                out.add(str(v).lower())
-            else:
-                collect_vals(v, out)
-    elif isinstance(obj, list):
-        for v in obj:
-            collect_vals(v, out)
-
-
-def thumb_words(t):
-    words = set()
-    labels = [str(x).lower() for x in (t.get("labels") or [])]
-    for lab in labels:
-        words.add(lab.split(":")[-1])
-        words.add(lab.replace(":", ""))
-    if t.get("type"):
-        words.add(str(t["type"]).lower())
-    vals = set()
-    collect_vals(t.get("attributes") or {}, vals)
-    for v in vals:
-        words.add(v)
-        words.update(v.split())
-    for rt in t.get("ramTags") or []:
-        try:
-            if float(rt.get("confScore") or 0) >= 0.8 and rt.get("tag"):
-                tag = str(rt["tag"]).lower()
-                words.add(tag)
-                words.update(tag.split())
-        except (TypeError, ValueError, AttributeError):
-            pass
-    words = {w.replace(" ", "") if w == "license plate" else w for w in words}
-    if "licenseplate" in words or any("plate" in l for l in labels):
-        words.add("licenseplate")
-    return labels, words
-
-
-def summarize(t):
-    labels = t.get("labels") or []
-    pick = lambda p: [l.split(":", 1)[1] for l in labels if l.lower().startswith(p + ":")]
-    attrs = t.get("attributes") or {}
-    return {
-        "type": t.get("type"),
-        "vehicleType": (attrs.get("vehicleType") or {}).get("val") or (pick("vehicleType") or [None])[0],
-        "color": (attrs.get("color") or {}).get("val") or (pick("color") or [None])[0],
-        "brand": (pick("vehicleBrand") or [None])[0],
-        "confidence": t.get("confidence"),
-        "thumb": t.get("croppedId"),
-    }
-
-
-def match_event(ev, toks, want_labels):
-    """Return the summary of the first detected object in the event that satisfies every word and label."""
-    md = ev.get("metadata") or {}
-    thumbs = md.get("detectedThumbnails") or md.get("detected_thumbnails") or []
-    evtypes = {str(x).lower() for x in (ev.get("smartDetectTypes") or ev.get("smart_detect_types") or [])}
-    if not toks and not want_labels:
-        return summarize(thumbs[0]) if thumbs else {"type": next(iter(evtypes), None)}
-    for t in thumbs:
-        labels, words = thumb_words(t)
-        words |= evtypes
-        if all(any(tok == w or tok == w.rstrip("s") or tok + "s" == w for w in words) for tok in toks) and all(w.lower() in labels for w in want_labels):
-            return summarize(t)
-    return None
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        replies = list(ex.map(ask, cams))
+    events, seen, window = [], set(), None
+    for data in replies:
+        cond = data.get("searchCondition") or {}
+        if cond.get("startTime") and cond.get("endTime"):
+            window = [cond["startTime"], cond["endTime"]]
+        for d in data.get("detections") or []:
+            eid = d.get("eventId")
+            if not eid or eid in seen:
+                continue
+            seen.add(eid)
+            events.append({"id": eid, "camera": d.get("cameraId"), "start": d.get("eventStart") or d.get("detectedAt"),
+                           "match": {"type": d.get("type"), "name": d.get("matchedGroupName") or ""}})
+    events.sort(key=lambda x: x.get("start") or 0, reverse=True)
+    return {"ok": True, "count": len(events), "window": window, "events": events}
 
 
 def fetch_window(start_ms, end_ms, types, limit=1000):
@@ -338,54 +292,6 @@ def fetch_window(start_ms, end_ms, types, limit=1000):
             break
         offset += limit
     return out
-
-
-def search(q):
-    now = int(time.time() * 1000)
-    days = max(1, min(int(float((q.get("days") or ["7"])[0])), 120))
-    end = int((q.get("end") or [now])[0])
-    start = int((q.get("start") or [end - days * 86400000])[0])
-    toks = tokens((q.get("q") or [""])[0])
-    want = [x for x in (q.get("labels") or [""])[0].split(",") if x]
-    cams = {x for x in (q.get("camera") or [""])[0].split(",") if x}
-    limit = max(1, min(int((q.get("limit") or ["300"])[0]), 1000))
-    types = ["smartDetectZone"]
-    if "ring" in (q.get("types") or [""])[0].split(","):
-        types.append("ring")
-    wins, s = [], start
-    while s < end:
-        e = min(s + 86400000, end)
-        wins.append((s, e))
-        s = e
-    scanned, found, errors, seen = 0, [], 0, set()
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        for res in ex.map(lambda w: _safe(w, types), wins):
-            if res is None:
-                errors += 1
-                continue
-            for ev in res:
-                if ev.get("id") in seen:
-                    continue
-                seen.add(ev.get("id"))
-                scanned += 1
-                cam = ev.get("camera") or ev.get("cameraId") or ""
-                if cams and cam not in cams:
-                    continue
-                m = match_event(ev, toks, want)
-                if m is None:
-                    continue
-                found.append({"id": ev.get("id"), "camera": cam, "start": ev.get("start"), "end": ev.get("end"), "score": ev.get("score"), "match": m})
-    found.sort(key=lambda x: x.get("start") or 0, reverse=True)
-    return {"ok": True, "count": len(found), "scanned": scanned, "windows": len(wins), "window_errors": errors,
-            "truncated": len(found) > limit, "start": start, "end": end, "words": toks, "events": found[:limit]}
-
-
-def _safe(w, types):
-    try:
-        return fetch_window(w[0], w[1], types)
-    except Exception as e:
-        log("Window failed:", e)
-        return None
 
 
 def face_of(ev):
@@ -616,7 +522,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._image(GROUPS + "/" + clean_id((q.get("id") or [""])[0]) + "/image")
                 return self._image("/proxy/protect/api/thumbnails/" + clean_id((q.get("id") or [""])[0], CROP_ID))
             if route == "/search":
-                return self._send(200, search(q))
+                return self._send(200, smart_search(q))
             if route == "/who":
                 return self._send(200, who(q))
             if route == "/backfill":
