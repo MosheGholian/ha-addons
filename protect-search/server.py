@@ -1,4 +1,4 @@
-import http.cookiejar, json, os, re, ssl, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import difflib, http.cookiejar, json, os, re, ssl, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -246,6 +246,65 @@ def face_write(route, body):
 NLS = "/proxy/protect/api/detection-nls"
 
 
+# Words that ask a question without describing anything, so "show me Dan yesterday" is still just a name.
+FILLER = set("show me find of when did was were is are the a an any all clip clips video videos footage search for "
+             "i want to see saw seen who has have came come coming go went leaving left arrive arrived here there "
+             "home house at on in from and or with time times please his her their".split())
+TIMEWORDS = set("today tonight yesterday ago since before after between last past this week month day days hour hours "
+                "weeks months morning afternoon evening night monday tuesday wednesday thursday friday saturday sunday "
+                "january february march april may june july august september october november december am pm".split())
+NOT_ALONE = {"man", "mail"}
+_known = {"at": 0.0, "rows": []}
+
+
+def known_people():
+    if time.time() - _known["at"] > 120:
+        _known.update(at=time.time(), rows=faces()["known"])
+    return _known["rows"]
+
+
+def named_in(text):
+    """Saved people named in the words, and the words left over that describe something else."""
+    words = [w[:-2] if w.endswith("'s") else w for w in re.findall(r"[a-z']+", text.lower().replace("\u2019", "'"))]
+    joined = " " + " ".join(words) + " "
+    people = [(p, p["name"].lower().split()) for p in known_people()]
+    hits = [(p, n) for p, n in people if " " + " ".join(n) + " " in joined]
+    if not hits:
+        hits = [(p, n) for p, n in people if any(len(w) >= 3 and w not in NOT_ALONE and w in words for w in n)]
+    used = {w for _, n in hits for w in n}
+    rest = [w for w in words if w not in used and w not in FILLER and w not in TIMEWORDS]
+    if not hits and rest:
+        # A slightly misspelled name, only when every describing word is close to a saved name.
+        vocab = {w for _, n in people for w in n if len(w) >= 4}
+        close = [difflib.get_close_matches(w, vocab, 3, 0.8) for w in rest]
+        if all(close):
+            want = {w for c in close for w in c}
+            hits, rest = [(p, n) for p, n in people if want & set(n)], []
+    return [p for p, _ in hits], rest
+
+
+def sightings(people, start, end, cams):
+    """Every event Protect has filed under these faces, newest first."""
+    def one(p):
+        params = [("excludeMotion", "true"), ("labels", "group:" + clean_id(p["id"])), ("labels", "smartDetectType:face"),
+                  ("orderDirection", "DESC"), ("limit", 100)]
+        if start and end:
+            params += [("start", int(start)), ("end", int(end))]
+        return p["name"], P.get("/proxy/protect/api/detection-search", params).get("events") or []
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for name, evs in ex.map(one, people[:12]):
+            for ev in evs:
+                if cams and ev.get("camera") not in cams:
+                    continue
+                row = found.setdefault(ev.get("id"), {"id": ev.get("id"), "camera": ev.get("camera"), "start": ev.get("start"),
+                                                      "match": {"type": "face", "name": name}})
+                if name not in row["match"]["name"]:
+                    row["match"]["name"] += ", " + name
+    return sorted(found.values(), key=lambda x: x.get("start") or 0, reverse=True)[:200]
+
+
 def smart_search(q):
     """Protect's own plain English search (Find Anything). Protect reads the words, ranks the detections
     and, unless a range is passed, reads any day or time out of the sentence itself."""
@@ -262,6 +321,18 @@ def smart_search(q):
     def ask(cam):
         return P.get(NLS, base + ([("cameras", cam)] if cam else []))
 
+    people, rest = named_in(text)
+    picked = [c for c in cams if c]
+    if people and not rest:
+        # Just a name: Protect's lookalike ranking mixes in other faces, so use what it filed under that person.
+        window = [int(start), int(end)] if start and end else None
+        if not window and set(re.findall(r"[a-z]+", text.lower())) & TIMEWORDS:
+            cond = P.get(NLS, [("searchText", text), ("limit", 1)]).get("searchCondition") or {}
+            if cond.get("startTime") and cond.get("endTime"):
+                window = [cond["startTime"], cond["endTime"]]
+        events = sightings(people, *(window or [None, None]), picked)
+        return {"ok": True, "count": len(events), "window": window, "events": events}
+
     with ThreadPoolExecutor(max_workers=4) as ex:
         replies = list(ex.map(ask, cams))
     events, seen, window = [], set(), None
@@ -277,6 +348,10 @@ def smart_search(q):
             events.append({"id": eid, "camera": d.get("cameraId"), "start": d.get("eventStart") or d.get("detectedAt"),
                            "match": {"type": d.get("type"), "name": d.get("matchedGroupName") or ""}})
     events.sort(key=lambda x: x.get("start") or 0, reverse=True)
+    if people:
+        # A name plus a description: keep the described matches that are that person, else show the person.
+        theirs = {x["id"]: x for x in sightings(people, *(window or [start, end]), picked)}
+        events = [theirs[x["id"]] for x in events if x["id"] in theirs] or list(theirs.values())
     return {"ok": True, "count": len(events), "window": window, "events": events}
 
 
