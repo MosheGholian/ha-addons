@@ -145,21 +145,57 @@ def faces():
 
 
 def person(q):
-    """The recent face pictures filed under one person, so a wrong one can be picked out."""
+    """The recent times Protect saw one face, newest first, each with its picture and clip."""
     gid = clean_id((q.get("id") or [""])[0])
     data = P.get("/proxy/protect/api/detection-search", [("excludeMotion", "true"), ("labels", "group:" + gid),
-                 ("labels", "smartDetectType:face"), ("orderDirection", "DESC"), ("limit", 60)])
+                 ("labels", "smartDetectType:face"), ("orderDirection", "DESC"), ("limit", 100)])
     out = []
     for ev in data.get("events") or []:
         for t in (ev.get("metadata") or {}).get("detectedThumbnails") or []:
             if t.get("type") == "face" and (t.get("group") or {}).get("id") == gid and t.get("objectId") and t.get("croppedId"):
-                out.append({"object": t["objectId"], "thumb": t["croppedId"], "camera": ev.get("camera"), "start": ev.get("start")})
+                out.append({"object": t["objectId"], "thumb": t["croppedId"], "event": ev.get("id"), "camera": ev.get("camera"),
+                            "start": ev.get("start"), "seen": t.get("clockBestWall") or ev.get("start")})
     return {"ok": True, "faces": out}
+
+
+def group_of(event, obj):
+    ev = P.get("/proxy/protect/api/events/" + event)
+    for t in ((ev or {}).get("metadata") or {}).get("detectedThumbnails") or []:
+        if t.get("objectId") == obj:
+            return (t.get("group") or {}).get("id")
+    return None
+
+
+def one_face(body):
+    """Put a name on a single sighting: join an existing person, or split it off and name it as a new one."""
+    obj, event = clean_id(body.get("object"), CROP_ID), clean_id(body.get("event"), CROP_ID)
+    if body.get("target"):
+        status = P.send("POST", "/proxy/protect/api/recognition/face/assign-group",
+                        {"objectIds": [obj], "groupId": clean_id(body.get("target"))})
+        return status, {}
+    name = " ".join(str(body.get("name") or "").split())[:80]
+    if not name:
+        return 400, {}
+    old = clean_id(body.get("from"))
+    status = P.send("POST", "/proxy/protect/api/recognition/v2/misrecognition", {"objectIds": [obj]})
+    if status >= 300:
+        return status, {}
+    for _ in range(8):
+        time.sleep(1)
+        gid = group_of(event, obj)
+        if gid and gid != old and FACE_ID.fullmatch(gid):
+            return P.send("PATCH", GROUPS + "/" + gid, {"name": name}), {}
+    return status, {"queued": True}
 
 
 def face_write(route, body):
     """Changes to the face database. Each one maps to a single Protect call."""
-    if route == "/face-name":
+    extra = {}
+    if route == "/face-one":
+        status, extra = one_face(body)
+        if status == 400:
+            return 400, {"ok": False, "error": "give a name"}
+    elif route == "/face-name":
         gid = clean_id(body.get("id"))
         name = " ".join(str(body.get("name") or "").split())[:80]
         if not name:
@@ -184,7 +220,7 @@ def face_write(route, body):
         return 502, {"ok": False, "error": "the Protect account used here is view only, so it cannot change faces"}
     if status >= 300:
         return 502, {"ok": False, "error": "Protect answered %s" % status}
-    return 200, {"ok": True}
+    return 200, dict({"ok": True}, **extra)
 
 STOP = set("a an the of at on in to for and or is was were did does do when who what which where show me find any anyone came come comes coming there that this with by from my our i it its last past today yesterday week night morning afternoon evening camera cameras clip clips video videos footage detection detections".split())
 ALIAS = {"pickup": "truck", "suvs": "suv", "trucks": "truck", "vans": "van", "cars": "car", "buses": "bus", "bikes": "bike", "motorcycles": "motorcycle",
