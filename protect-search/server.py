@@ -84,8 +84,101 @@ class Protect:
             except Exception as e:
                 raise RuntimeError("Could not reach Protect (%s)" % e.__class__.__name__)
 
+    def send(self, method, path, body=None):
+        """A change (PATCH, POST, DELETE). Returns the status code; Protect often answers with an empty body."""
+        data = None if body is None else json.dumps(body).encode()
+        for attempt in (0, 1):
+            with self.lock:
+                if not self.ok:
+                    self.login()
+            headers = {"Accept": "application/json", "X-CSRF-Token": self.csrf}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request("https://%s%s" % (HOST, path), data=data, method=method, headers=headers)
+            try:
+                with self.opener.open(req, timeout=30) as r:
+                    self._remember(r)
+                    r.read()
+                    return r.status
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403) and attempt == 0:
+                    self.ok = False
+                    continue
+                return e.code
+            except Exception as e:
+                raise RuntimeError("Could not reach Protect (%s)" % e.__class__.__name__)
+
 
 P = Protect()
+FACE_ADMINS = {str(x).strip() for x in (OPTS.get("face_admins") or []) if str(x).strip()}
+GROUPS = "/proxy/protect/api/recognition/face/groups"
+FACE_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+CROP_ID = re.compile(r"[A-Za-z0-9_-]{6,80}")
+
+
+def clean_id(value, pattern=FACE_ID):
+    value = str(value or "").strip()
+    if not pattern.fullmatch(value):
+        raise ValueError("bad id")
+    return value
+
+
+def faces():
+    """Every face group in Protect, split into people who have a name and faces still waiting for one."""
+    known, unknown = [], []
+    for page in range(1, 21):
+        data = P.get(GROUPS, [("labels", "groupType:known,groupType:interest,groupType:unknown"), ("minConfidence", 30),
+                              ("orderBy", "name"), ("orderDirection", "asc"), ("pageSize", 100), ("page", page)])
+        for g in data.get("groups") or []:
+            name = str(g.get("name") or g.get("matchedName") or "").strip()
+            row = {"id": g.get("id"), "name": name, "count": g.get("detectionsCount") or 0, "last": g.get("lastDetectedAt") or 0}
+            (known if name else unknown).append(row)
+        if not (data.get("links") or {}).get("next"):
+            break
+    known.sort(key=lambda r: r["name"].lower())
+    unknown.sort(key=lambda r: r["last"], reverse=True)
+    return {"ok": True, "known": known, "unknown": unknown}
+
+
+def person(q):
+    """The recent face pictures filed under one person, so a wrong one can be picked out."""
+    gid = clean_id((q.get("id") or [""])[0])
+    data = P.get("/proxy/protect/api/detection-search", [("excludeMotion", "true"), ("labels", "group:" + gid),
+                 ("labels", "smartDetectType:face"), ("orderDirection", "DESC"), ("limit", 60)])
+    out = []
+    for ev in data.get("events") or []:
+        for t in (ev.get("metadata") or {}).get("detectedThumbnails") or []:
+            if t.get("type") == "face" and (t.get("group") or {}).get("id") == gid and t.get("objectId") and t.get("croppedId"):
+                out.append({"object": t["objectId"], "thumb": t["croppedId"], "camera": ev.get("camera"), "start": ev.get("start")})
+    return {"ok": True, "faces": out}
+
+
+def face_write(route, body):
+    """Changes to the face database. Each one maps to a single Protect call."""
+    if route == "/face-name":
+        gid = clean_id(body.get("id"))
+        name = " ".join(str(body.get("name") or "").split())[:80]
+        if not name:
+            return 400, {"ok": False, "error": "give a name"}
+        status = P.send("PATCH", GROUPS + "/" + gid, {"name": name})
+    elif route == "/face-merge":
+        source, target = clean_id(body.get("source")), clean_id(body.get("target"))
+        if source == target:
+            return 400, {"ok": False, "error": "same person"}
+        status = P.send("POST", "/proxy/protect/api/recognition/v2/merge-group", {"fromGroupIds": [source], "toGroupId": target})
+    elif route == "/face-wrong":
+        ids = [clean_id(x, CROP_ID) for x in (body.get("objects") or [])][:60]
+        if not ids:
+            return 400, {"ok": False, "error": "pick a picture"}
+        status = P.send("POST", "/proxy/protect/api/recognition/v2/misrecognition", {"objectIds": ids})
+    elif route == "/face-delete":
+        status = P.send("DELETE", GROUPS + "/" + clean_id(body.get("id")))
+    else:
+        return 404, {"ok": False, "error": "unknown route"}
+    log("Face change", route, "answered", status)
+    if status >= 300:
+        return 502, {"ok": False, "error": "Protect answered %s" % status}
+    return 200, {"ok": True}
 
 STOP = set("a an the of at on in to for and or is was were did does do when who what which where show me find any anyone came come comes coming there that this with by from my our i it its last past today yesterday week night morning afternoon evening camera cameras clip clips video videos footage detection detections".split())
 ALIAS = {"pickup": "truck", "suvs": "suv", "trucks": "truck", "vans": "van", "cars": "car", "buses": "bus", "bikes": "bike", "motorcycles": "motorcycle",
@@ -406,6 +499,40 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _image(self, path):
+        status, data = P.get(path, raw=True)
+        if status != 200:
+            return self._send(404, {"ok": False, "error": "no picture"})
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png" if data[:4] == b"\x89PNG" else "image/jpeg")
+        self.send_header("Cache-Control", "private, max-age=600")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _may_edit_faces(self):
+        """With face_admins set, only those Home Assistant users (named by ingress) reach the face screens."""
+        return not FACE_ADMINS or self.headers.get("X-Remote-User-Id", "") in FACE_ADMINS
+
+    def do_POST(self):
+        if self.client_address[0] not in ALLOWED or not self._may_edit_faces():
+            return self._send(403, {"ok": False, "error": "forbidden"})
+        try:
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self._send(415, {"ok": False, "error": "send JSON"})
+            size = int(self.headers.get("Content-Length") or 0)
+            if not 0 < size <= 20000:
+                return self._send(400, {"ok": False, "error": "bad body"})
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict):
+                return self._send(400, {"ok": False, "error": "bad body"})
+            return self._send(*face_write(urllib.parse.urlsplit(self.path).path.rstrip("/"), body))
+        except ValueError as e:
+            return self._send(400, {"ok": False, "error": str(e)})
+        except Exception as e:
+            log("Request failed:", e)
+            return self._send(502, {"ok": False, "error": str(e)})
+
     def do_GET(self):
         if self.client_address[0] not in ALLOWED:
             return self._send(403, {"ok": False, "error": "forbidden", "from": self.client_address[0]})
@@ -413,6 +540,16 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         route = u.path.rstrip("/")
         try:
+            if route in ("/faces", "/person", "/face-image", "/face-crop"):
+                if not self._may_edit_faces():
+                    return self._send(403, {"ok": False, "error": "forbidden"})
+                if route == "/faces":
+                    return self._send(200, faces())
+                if route == "/person":
+                    return self._send(200, person(q))
+                if route == "/face-image":
+                    return self._image(GROUPS + "/" + clean_id((q.get("id") or [""])[0]) + "/image")
+                return self._image("/proxy/protect/api/thumbnails/" + clean_id((q.get("id") or [""])[0], CROP_ID))
             if route == "/search":
                 return self._send(200, search(q))
             if route == "/who":
