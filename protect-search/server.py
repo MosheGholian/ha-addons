@@ -45,6 +45,9 @@ class Protect:
             self.csrf = t
 
     def login(self):
+        # Start clean: Protect refuses (403) a sign in that still carries the old session cookie.
+        self.jar.clear()
+        self.csrf = ""
         body = json.dumps({"username": USER, "password": PASSWORD, "remember": True, "token": ""}).encode()
         req = urllib.request.Request("https://%s/api/auth/login" % HOST, data=body, method="POST",
                                      headers={"Content-Type": "application/json", "Accept": "application/json"})
@@ -101,7 +104,8 @@ class Protect:
                     r.read()
                     return r.status
             except urllib.error.HTTPError as e:
-                if e.code in (401, 403) and attempt == 0:
+                # 401 is an expired session. 403 on a change means this account may not make it.
+                if e.code == 401 and attempt == 0:
                     self.ok = False
                     continue
                 return e.code
@@ -176,6 +180,8 @@ def face_write(route, body):
     else:
         return 404, {"ok": False, "error": "unknown route"}
     log("Face change", route, "answered", status)
+    if status == 403:
+        return 502, {"ok": False, "error": "the Protect account used here is view only, so it cannot change faces"}
     if status >= 300:
         return 502, {"ok": False, "error": "Protect answered %s" % status}
     return 200, {"ok": True}
