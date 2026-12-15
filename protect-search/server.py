@@ -158,6 +158,27 @@ def person(q):
     return {"ok": True, "faces": out}
 
 
+def recent():
+    """The latest faces seen on any camera, newest first, each with its name if it has one."""
+    people = faces()
+    names = {p["id"]: p["name"] for p in people["known"]}
+    data = P.get("/proxy/protect/api/detection-search", [("excludeMotion", "true"), ("labels", "smartDetectType:face"),
+                 ("orderDirection", "DESC"), ("limit", 100)])
+    out = []
+    for ev in data.get("events") or []:
+        seen = set()
+        for t in (ev.get("metadata") or {}).get("detectedThumbnails") or []:
+            gid = (t.get("group") or {}).get("id")
+            if t.get("type") != "face" or not gid or gid in seen or not t.get("objectId") or not t.get("croppedId"):
+                continue
+            seen.add(gid)
+            out.append({"object": t["objectId"], "thumb": t["croppedId"], "event": ev.get("id"), "camera": ev.get("camera"),
+                        "start": ev.get("start"), "seen": t.get("clockBestWall") or ev.get("start"),
+                        "group": gid, "name": names.get(gid, "")})
+    out.sort(key=lambda r: r["seen"] or 0, reverse=True)
+    return {"ok": True, "faces": out, "known": people["known"], "unknown": people["unknown"]}
+
+
 def group_of(event, obj):
     ev = P.get("/proxy/protect/api/events/" + event)
     for t in ((ev or {}).get("metadata") or {}).get("detectedThumbnails") or []:
@@ -582,11 +603,13 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         route = u.path.rstrip("/")
         try:
-            if route in ("/faces", "/person", "/face-image", "/face-crop"):
+            if route in ("/faces", "/recent", "/person", "/face-image", "/face-crop"):
                 if not self._may_edit_faces():
                     return self._send(403, {"ok": False, "error": "forbidden"})
                 if route == "/faces":
                     return self._send(200, faces())
+                if route == "/recent":
+                    return self._send(200, recent())
                 if route == "/person":
                     return self._send(200, person(q))
                 if route == "/face-image":
